@@ -1,0 +1,28 @@
+.DS_Store
+__pycache__/
+*.pyc
+.claude/
+.venv/
+
+# the browser demo is its own repository: https://github.com/N8python/omniglot-sketch-lm-demo
+webdemo/
+
+# data, checkpoints, logs
+data/
+logs/
+fsq_ae/artifacts/
+fsq_ae/sheets/
+fsq_ae/ood/
+fsq_ae/oneshot/
+fsq_ae/wandb/
+spark-gpt/checkpoints/
+spark-gpt/logs/
+spark-gpt/cache/
+spark-gpt/wandb/
+
+# lab notebook
+fsq_ae/EXPERIMENT.md
+
+# only the paper figures are kept from sheets/
+sheets/*
+!sheets/figure_*.png

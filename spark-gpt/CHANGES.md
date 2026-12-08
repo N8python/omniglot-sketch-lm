@@ -1,0 +1,590 @@
+# Changes
+
+## 2026-12-02 — fine-tuning: `--init-from`, `--epochs` (omniglotProject clone)
+
+- **`--init-from <weights>`**: load model weights (a `model_final.pt` state dict or a
+  resumable `ckpt_step*.pt`) after the muP init, strictly; the optimizer and LR
+  schedule start fresh. Recorded in the config and the resume fingerprint.
+- **`--epochs N`**: the batch schedule is N passes over the packed batches, each
+  pass with its own shuffle (pass 0 is the order a single-pass run always had);
+  one warmup + cosine schedule spans all passes. With one rank and
+  `--save-every <batches per epoch>` a checkpoint lands on every epoch boundary
+  (`batches_per_epoch` is in `config.json`).
+- **`run_single.sh`**: a one-GPU run holding `~/DDP_LOCK`.
+
+## 2026-12-01 — image-token documents (omniglotProject clone)
+
+Local changes to this clone (base `b2d15c1`) so the trainer can pretrain on
+documents of image tokens instead of text. Text caches and jsonl behave as before.
+
+- **Image-token caches** (`tokenizer.type == "image-tokens-v1"`): built outside
+  this repo (`omniglotProject/pretrain/build_corpus.py`) directly in the
+  document-cache format. The stream interleaves FSQ code tokens with input-only
+  position and image-boundary tokens; the spec carries `loss_below` (only targets
+  with id < `loss_below` are scored) and `positions` (code tokens per image).
+  There is no text and no `tokenizer.json`; the HF export writes
+  `tokenizer_spec.json` instead of a tokenizer.
+- **Loss on scored targets only**: `materialize_packed_batch(..., loss_below=)`
+  ignores targets at or above the threshold, and `DocumentTokens.loss_bounds`
+  counts the scored targets per document (one pass over the cache at startup).
+  Each step's loss and gradient are normalized by the step's global scored
+  count, so `loss` is the mean cross-entropy per scored token; token and
+  throughput counters still count every real token. Ranks also compare their
+  scored counts before training.
+- **Several validation sets**: `--val-path name=path,name=path,...`. The first
+  is the headline `val_loss`; every set is also reported as `val_loss_<name>`
+  (`val/loss_<name>` in W&B). For image caches the per-unit metric is
+  `val_bits_per_image` instead of `val_bpb`.
+- **`run_ddp.sh`**: one rank of a two-node run over the ConnectX link, holding
+  `~/DDP_LOCK`.
+
+## 2026-10-04 — superword BPE, FineWeb caches, fused LM-head cross-entropy
+
+The trainer is no longer byte-only: the tokenizer comes from the data cache.
+
+- **Superword BPE** (`tokenize_data.py train-tokenizer`): byte-level BPE with
+  no word-level pre-tokenization, so merges may span words and punctuation
+  (`as many as `, `insight into the `); the one rule is that every decimal
+  digit is its own token, so numbers are always spelled digit by digit.
+  BOS/EOS/PAD (`<|bos|>`, `<|eos|>`, `<|pad|>`) are the last three ids; text
+  that happens to contain those strings encodes as ordinary text. Trained on
+  a uniform random sample (each document kept with a seeded probability).
+  Memory grows with the sample (no word repeats to dedupe): 1 GB of text takes
+  14 min and ~65 GB RAM on a GB10, which caps the sample at ~1.5 GB.
+  `tokenizers/fineweb10bt-superword-32k/` is the 32,768-token one trained on
+  1.03 GB of FineWeb `sample-10BT` (training side only: `--val-frac 0.1
+  --split-seed 0`, the split of the caches below): 5.10 bytes/token on
+  held-out FineWeb.
+- **Caches from parquet, split by hash** (`tokenize_data.py build`): reads a
+  directory of parquet files or a jsonl file. A document is in validation iff a
+  seeded BLAKE2b hash of its id falls in the bottom `--val-frac`, decided
+  before tokenization, so the tokenizer's sample can exclude validation
+  (train it with the same `--val-frac` / `--split-seed`). Documents longer
+  than `--max-doc-tokens` (or `--max-doc-bytes`, checked before encoding) are
+  dropped, never split; each side is then written in its own seeded
+  permutation, so any prefix is a uniform sample. Per-document UTF-8 byte
+  lengths are stored. FineWeb `sample-10BT` at `--max-doc-tokens 4095`: 6.95B
+  training tokens (13.2M docs), 770M validation tokens, 1.1% of documents (15%
+  of tokens) dropped; 16 min to build.
+- **Trainer**: vocabulary size and special ids from the cache's tokenizer;
+  validation reports `val_bpb`, bits per UTF-8 byte of the validation text
+  (every document's EOS prediction included), comparable across tokenizers;
+  the HF export ships the trained `tokenizer.json`, prepending BOS on encode
+  like the training inputs.
+- **Fused LM head + cross-entropy** (`--fused-ce`, default on,
+  `_LinearCrossEntropy`). With a 32k vocabulary the loss ran outside the
+  compiled graph on a fp32 copy of the (49,152 x 32,768) logits: 355 ms of a
+  768 ms step, 33.7 GiB peak. Now, per 8,192-token chunk, a bf16 GEMM writes
+  the chunk's logits, one Triton kernel per row computes the fp32 log-sum-exp
+  and loss and writes `softmax - onehot` over them in bf16, and two GEMMs
+  produce dh and dW; the backward only scales them. 50M BPE: 64.2k -> 96.9k
+  tok/s, 33.7 -> 13.4 GiB; loss curve matches the unfused path. Byte-level is
+  unchanged (123.3k tok/s).
+
+Matched comparison, 50M default recipe and hyperparameters (tuned for bytes),
+one seed each: both caches built from `sample-10BT` with `--max-doc-bytes
+4095` (identical documents in identical order, so the byte model fits 4096
+positions), the same 6,115 validation documents (10.0 MB), a full cosine
+schedule over each run's own steps, ~50 minutes of training:
+
+| | steps | training time | text seen | final val |
+| --- | ---: | ---: | ---: | ---: |
+| byte-level (259) | 7,500 | 3,249 s | ~368 MB | 1.3036 bpb |
+| superword BPE (32k) | 5,900 | 2,890 s | ~1.46 GB | **1.2734 bpb** |
+
+BPE ends 0.030 bpb lower in 11% less time. The byte model is far more
+efficient per byte of text (it is at 1.30 after ~370 MB; BPE was near 1.48
+there) but spends ~5x the compute per byte, and its attention work per token
+is 5x BPE's on the same documents (sum of squared segment lengths per window:
+2,214 vs 443), which is also why its steps here took 432 ms rather than the
+~400 ms of the old capped-at-2,048-bytes data.
+
+## 2026-10-04 — tokenized document caches (`tokenize_data.py`)
+
+Training no longer has to hold the corpus in RAM. `tokenize_data.py` streams a
+jsonl corpus once and writes a cache: `uint16` token shards (every document as
+`[BOS] tokens [EOS]`, never split across shards), `int64` per-document offsets
+and a `manifest.json` with the tokenizer, the source checksum and the totals.
+`--train-path` / `--val-path` accept the cache directory; the trainer
+memory-maps the shards, keeps only document offsets in RAM, and reads each
+batch's documents when it is built (`DocumentTokens`). The tokenizer is still
+byte-level -- the cache encodes exactly what the jsonl path did -- and is
+defined in `tokenize_data.py`, which is where a BPE tokenizer will go.
+
+- Full 1B-token selection (786,311 docs, 20,644 batches): load + batch plan
+  19.3 s -> 0.1 s, peak process memory 4.54 -> 0.99 GB (mostly the torch
+  import), 0.25 ms to build a batch. Writing the cache: 5.4 s for 1 GB.
+- Exactness: all 20,644 batches of the 1B schedule (ids, targets, positions,
+  cu_seqlens) are identical between the cache and jsonl paths; a 5M-token run
+  from each tracks to 5 decimals through step 12 and then within run-to-run
+  noise (fresh-compile nondeterminism), 123.4k vs 122.7k tok/s.
+- The jsonl path drops its two full pair-stream copies of the corpus too:
+  batches are cut from document spans on both paths.
+- DDP: ranks all-gather (cache digest, loss tokens, docs) at startup and all
+  stop if any differ (every node reads its own copy). 2-node run from the
+  cache: 229.7k tok/s aggregate. The cache digest identifies content, not
+  layout: the same data sharded differently has the same digest, and it joins
+  the resume fingerprint for cache runs (jsonl fingerprints are unchanged, so
+  existing checkpoints still resume).
+
+## 2026-10-01 — dense MLP RMSNorm folded into the SwiGLU GEMM; Muon update fused into Newton-Schulz
+
+1. **`--fused-norm-mlp` (default on), `_NormSwiGLU`.** The bf16 dense MLP's
+   post-attention RMSNorm gets the treatment the attention input norm got in
+   the previous entry: its weight is folded into the gate_up weight, the
+   fused SwiGLU GEMM accumulates the row sum of squares from the x tiles it
+   already reads and scales gate/up by rstd before the activation, and the
+   normalized input is never written or saved (-0.75 GiB peak at 50M). In the
+   backward, scaling dh by rstd makes both SwiGLU kernels produce
+   `rstd * d_gu`, so the weight gradient and the dgrad need no extra pass; the
+   norm backward stays a torch op so inductor keeps fusing it with the
+   residual-gradient add. Per layer at 50M the GEMM costs 0.08 ms more and the
+   0.45 ms norm pass is gone. At hidden 1024 the GEMM moves to 128x64 tiles /
+   4 stages, which also beats the old 64x64 plain kernel (9.0 vs 10.1 ms).
+   Closer to an fp32 reference than the unfused path (output and every
+   gradient, hidden 512 and 1024). `--fp8-mlp` and MoE blocks are unaffected
+   (their norms were already fused or feed the router).
+2. **Muon parameter update in the last Newton-Schulz product.** The update
+   was a `_foreach_add_` of transposed bf16 views into fp32 parameters, which
+   fell back to 64 separate elementwise kernels (2.4 ms/step). The last NS
+   GEMM now applies `p += -lr * result` itself (the result rounded to bf16
+   first, as before) through a cached per-matrix parameter-address table: the
+   bf16 result is never written. Bit-identical parameters after each step.
+
+Throughput (5M tokens, 104 steps, steady window; one fresh compile per run):
+
+| | `59fdba2` | this tree | |
+| --- | ---: | ---: | ---: |
+| dense 50M | 120.4k-120.7k (407 ms/step) | **122.6k-123.0k (399-401 ms)** | +1.6-1.9% |
+| dense 0.6B | 17.0k-17.2k | **17.4k-17.6k** | +2.5% |
+| dense 50M `--fp8-mlp` (Muon only) | 139.0k-140.0k | **140.4k** | +0.5% |
+| MoE 8x2 (Muon only) | 87.4k | **87.7k** | +0.3% |
+
+The 50M runs split the two: 122.6k with the norm fusion alone, 123.0k with both.
+
+Quality, the 4,100-step parity protocol (bf16; final held-out loss, training
+time): `59fdba2` 0.8809 / 0.8771 (1,673 s), this tree 0.8753 / 0.8765
+(1,641 s). `--fp8-mlp` and MoE only get the bit-identical Muon change.
+
+## 2026-10-01 — input RMSNorm folded into the qkv GEMM; attention delta folded into dQ
+
+A fresh kernel trace of the 50M `--fp8-mlp` step on `0d80ecd` (365 ms GPU,
+no idle gaps): fp8 MLP 153 ms, attention core 91.5 ms, attention projections
+60 ms (at the bandwidth floor), input RMSNorm 21.5 ms, optimizer 17 ms, q/k
+norm + RoPE forward 12 ms. Two of those buckets still paid for passes that
+only moved data:
+
+1. **`--fused-norm-qkv` (default on), `_NormQKVAttention`.** Each attention
+   block's input RMSNorm was a separate pass each way: write the normalized
+   input and read it back in the qkv GEMM, then re-read the qkv dgrad's output
+   in the norm backward. Now the norm weight is folded into the qkv weight
+   (`W' = W * w`) and `_norm_qkv_fwd_kernel` computes `qkv = rstd * (x @ W'^T)`,
+   accumulating the row sum of squares from the same x tiles the MMA reads:
+   x is read once and the normalized copy is never written or saved (-0.75
+   GiB peak at 50M). The Function covers the whole attention sub-block so its
+   backward sees `dh`: the attention epilogues store `G' = rstd * dqkv`, which
+   makes the weight gradient a plain GEMM (`dW' = G'^T @ x`), and
+   `_norm_qkv_dgrad_kernel` computes `dx = dh + P - (rstd^2/D) x rowsum(x P)`,
+   `P = G' @ W'`, in one pass over whole rows (qkv dgrad + norm backward +
+   residual-gradient add). At hidden 1024 that whole-row tile re-reads W'
+   every 32 rows and loses to GEMM + norm backward (8.2 vs 6.0 ms/layer), so
+   wider models use the two-pass form; the fused forward wins at both widths.
+   Numerics: closer to an fp32 reference than the unfused path for the block
+   output and every gradient (the normalized input is never rounded to bf16).
+2. **Attention backward:** the `delta = rowsum(dO * O)` preprocess (0.5
+   ms/layer, bandwidth-bound) is gone. The dQ kernel loads the dO tile anyway,
+   so it now runs first, computes delta itself and stores it for the dK/dV
+   kernel. A tile sweep on real packed windows moved dQ to BLOCK_N=32, 3
+   stages; forward and dK/dV were already at their best configs.
+
+Per layer at 50M (bf16 trace, 424.0 -> 406.9 ms/step): norm + qkv forward
+1.21 -> 0.80 ms, qkv dgrad + norm backward 1.60 -> 1.31 ms, attention
+backward 4.47 -> 3.97 ms. The first tile configs of the two new kernels made
+them no faster than the passes they replaced in-graph; a microbenchmark sweep
+(forward 128x128x32 / 4 warps, dgrad 32 rows x 32 / 8 warps) found the above.
+
+Throughput (5M tokens, 104 steps, steady window; one fresh compile on each
+GB10; the 0.6B rows are same-box A/Bs, main and this tree back to back on
+each box):
+
+| | `0d80ecd` | this tree | |
+| --- | ---: | ---: | ---: |
+| dense 50M | 115.0k (427 ms/step) | **120.4k-120.7k (407 ms)** | +4.8% |
+| dense 50M `--fp8-mlp` | 132.6k-133.0k (370 ms) | **139.0k-140.0k (351-354 ms)** | +5.0% |
+| MoE 8x2 | 85.2k | **87.4k** | +2.6% |
+| MoE 8x2 `--fp8-mlp` | 92.4k | **95.3k** | +3.2% |
+| dense 0.6B | 16.5k-16.7k | **17.0k-17.2k** | +3.0-3.2% |
+| dense 0.6B `--fp8-mlp` | 19.0k-19.2k | **19.5k-19.7k** | +2.4-2.5% |
+| dense 50M, 2 nodes | 216k | **224k** (1.86x) | +3.5% |
+
+One earlier 0.6B bf16 run of this tree measured 16.1k with the same GEMM
+autotune picks as the 17.2k run on the same box; unexplained.
+
+Quality, the 4,100-step parity protocol (final held-out loss; training time):
+
+| | `0d80ecd` | this tree |
+| --- | ---: | ---: |
+| bf16 | 0.8791, 0.8775 (1,758 s) | 0.8809, 0.8771 (1,673 s) |
+| `--fp8-mlp` | 0.8757, 0.8761, 0.8762, 0.8843 (1,537 s) | 0.8767 (1,459 s) |
+
+Means 0.8783 vs 0.8790 (bf16): the two runs of each tree differ by more
+than the trees do.
+
+## 2026-10-01 — Triton attention replaces flash-attn on the default path
+
+Flash-attn was 27% of the fp8 step, and its main kernels were already
+efficient (~55 TFLOP/s); the waste was around them. The backward spent 2.4
+ms/layer outside its main kernel: `dot_do_o` (D = rowsum(dO*O) plus zeroing an
+fp32 dQ accumulator), the fp32 -> bf16 dQ conversion, and the dK/dV sum over
+each GQA group. Then our own kernel re-read dq/dk to apply the RoPE + qk-norm
+backward. `--triton-attention` (default on) replaces flash-attn on the fused
+q/k-norm + RoPE path with four Triton kernels in `train.py`:
+
+- forward: online-softmax varlen causal attention (GQA by kv-head index),
+  base-2 LSE; matches flash-attn's speed (1.20 vs 1.23 ms per layer).
+- backward: a delta preprocess, a dK/dV kernel that owns one kv head and loops
+  over its query heads (native GQA: nothing to sum), and a dQ kernel that writes
+  bf16 directly (no fp32 accumulator, no atomics, no conversion). Both epilogues
+  apply the RoPE + qk-norm backward and write d(pre-norm q/k) straight into
+  `dqkv`, with deterministic per-program norm-weight partials, so the separate
+  q/k-norm backward kernel is gone. P is recomputed twice (~1.4x the main
+  kernel's FLOPs) and the whole backward is still faster: 4.3 vs 5.6 ms before
+  the fusion. The backward is now bit-deterministic.
+- numerics match flash-attn: errors against an fp32 reference are within
+  1.5x of flash-attn's on every output and gradient.
+
+The forward q/k-norm + RoPE stays a separate pass: fusing it would re-normalize
+and re-rotate every K tile once per query block that reads it, with RoPE table
+gathers costing ~1-2 GB of L2 traffic per step.
+
+Inductor pitfalls hit on the way (both cost a full 100 MB copy per layer): a
+user Triton kernel that writes into a *view* makes inductor clone the view's
+base, and so does passing one buffer to a kernel as two mutable arguments --
+kernels get whole tensors plus column offsets, one mutable output each. And
+splitting the inner-loop dots into two half-width (K = 64) products to get the
+rotate-half pairs cost ~20%: the accumulator is split once, in the epilogue.
+
+Throughput (5M tokens, 104 steps, steady window; the `f3226a8` column and the
+dense `--fp8-mlp` row are one fresh compile on each GB10, the rest one run):
+
+| | flash-attn (`f3226a8`) | `--triton-attention` | |
+| --- | ---: | ---: | ---: |
+| dense 50M | 106.4k (462 ms/step) | **115.0k (427 ms)** | +8.1% |
+| dense 50M `--fp8-mlp` | 121.1k-121.3k (405 ms) | **132.6k-133.0k (370 ms)** | +9.5% |
+| MoE 8x2 | 80.0k-80.4k | **85.2k** | +6.2% |
+| MoE 8x2 `--fp8-mlp` | 87.8k-88.1k | **92.4k** | +5.0% |
+| dense 0.6B | 15.3k-15.5k | **16.5k** | +7% |
+| dense 0.6B `--fp8-mlp` | 17.4k-17.7k | **19.3k** | +9.6% |
+| dense 50M, 2 nodes | 204k | **216k** (1.88x) | |
+
+Quality, the 4,100-step parity protocol (final held-out loss): bf16 0.8791 vs
+0.8810 with flash-attn. With `--fp8-mlp`, flash-attn gave 0.8762 twice and this
+path 0.8843, 0.8757 and 0.8761: the first run fell behind by end of warmup
+(1.378 at step 410, the worst of any run) and never recovered, while the other
+two track flash-attn within 0.0005 at every checkpoint -- an unlucky trajectory
+rather than a systematic shift (it was not the GB10: a repeat on the same box
+gave 0.8761).
+
+`--no-triton-attention` restores flash-attn varlen; the unfused
+(`--no-fused-qk-rope`) path keeps using it.
+
+## 2026-10-01 — `--fp8-mlp` extends to MoE experts
+
+`_FP8Experts` is the MoE twin of `_FP8MLPBlock`: the same fp8 storage
+(`x`, `gu`, `h` e4m3; `d_gu` e5m2), delayed per-tensor scales and epilogue
+placement of the SwiGLU backward, as grouped kernels whose programs find their
+expert from the routing offsets. The gather into expert order is fused with the
+e4m3 quantization of `x`; expert weights get per-expert e4m3 copies (fp32
+masters and gradients). The router, the sort and the router-weighted top-k
+combine stay bf16, so routing decisions never see fp8 noise. Same flag:
+`--fp8-mlp` now covers dense MLPs and experts.
+
+Grouped-specific findings:
+
+- An arbitrary per-expert `row_start` makes token-contiguous loads unprovably
+  aligned, and a row-boundary mask that varies inside a contiguous group
+  forces scalar loads: the first gate_up weight-gradient kernel took 17.6 ms.
+  Loops now start on a block boundary and the weight gradient reads `x` row
+  major (1.9 ms).
+- Single layers are routinely very unbalanced (one captured layer sent 49% and
+  35% of its tokens to two experts; the logged router stats average this
+  away). The down-proj weight gradient therefore splits every expert into
+  4,096-row chunks accumulated with fp32 atomics (1.79 -> 1.37 ms on that
+  layer) -- its summation order, like flash-attn's backward, is not
+  run-to-run deterministic. DDP ranks still agree bit for bit (the gradients
+  are all-reduced).
+- `torch._scaled_grouped_mm` is limited to sm_90/sm_100, so the grouped dgrad
+  stays in Triton (1.5 ms vs cuBLAS's 1.0 ms for the dense equivalent); that
+  and the routing/combine and Muon cost of 164M parameters, which fp8 does not
+  touch, are why MoE gains less than dense.
+
+| MoE 8x2 | `143fab2` (bf16) | `--fp8-mlp` | |
+| --- | ---: | ---: | ---: |
+| steady window tok/s | 80.0k-80.4k (612-614 ms/step) | **87.8k-88.1k (558-560 ms/step)** | +9.6% |
+| peak alloc | 18.10 GiB | 13.78 GiB | -24% |
+
+Quality, the 4,100-step parity protocol on the MoE default (held-out loss):
+
+| step | 410 | 820 | 1230 | 1640 | 2050 | 2460 | 2870 | 3280 | 3690 | 4100 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bf16 | 1.2929 | 1.0735 | 1.0053 | 0.9629 | 0.9322 | 0.9069 | 0.8865 | 0.8710 | 0.8598 | 0.8529 |
+| `--fp8-mlp` | 1.2869 | 1.0726 | 1.0031 | 0.9609 | 0.9298 | 0.9051 | 0.8846 | 0.8693 | 0.8581 | 0.8514 |
+
+Ahead at every checkpoint, as with dense; router healthy (no unused experts).
+Dense `--fp8-mlp` throughput is unchanged (121.1k-121.3k).
+
+Also fixed (`143fab2`): the fp8 guard read `block.mlp.down_proj` before
+checking `is_sparse`, which crashed every MoE model with or without the flag;
+a regression test now trains a mixed dense/MoE model with the flag off and on.
+
+## 2026-10-01 — `--fp8-mlp`: fp8-storage dense MLP (opt-in)
+
+At dim 512 the MLP kernels are bandwidth-bound on their activations, not
+their weights (a weight is ~3 MB; `gu`, `h` and their gradients are
+75-450 MB per layer), so fp8 pays only if the *activations* and *activation
+gradients* live in fp8 end to end. `_FP8MLPBlock` replaces the whole
+post-attention sub-block (RMSNorm -> SwiGLU MLP -> residual):
+
+- forward: RMSNorm writes `x` straight to e4m3 (row-major for the GEMM, plus
+  a token-contiguous copy for the weight gradient); the fused SwiGLU GEMM
+  (fp8 MMA) writes `gu` and `h` in e4m3; the down projection (fp8 MMA) adds
+  the residual in its epilogue.
+- backward: the down-proj dgrad runs the SwiGLU backward in its epilogue and
+  writes `d_gu` once, in e5m2 (`dh` is never stored; with fp8 storage this is
+  cheaper than the bf16 design's recompute-in-every-consumer); gate_up dgrad is
+  a cuBLAS fp8 GEMM (`_scaled_mm`), gate_up and down wgrad are Triton fp8
+  GEMMs (the down wgrad quantizes `dy` to e5m2 in registers); one kernel does
+  the RMSNorm backward + residual gradient.
+- scaling: delayed per-tensor power-of-two scales with one binade of
+  headroom; kernels record each tensor's amax with atomics and the trainer
+  rolls them into the next step's scales after the prewarm step and every
+  optimizer step. Master weights stay fp32 (an e4m3 copy per call); weight and
+  norm-weight gradients are fp32. Validation and export use the bf16 path.
+
+fp8 MMA on GB10 wants both operands contiguous along the reduction: the
+gate_up dgrad takes a transposed copy of the (tiny) fp8 weight, the wgrad a
+transposed copy of fp8 `x` written by the norm kernel. Block-scaled MXFP8
+(`tl.dot_scaled`) is slower than bf16 on sm_121 in Triton 3.7 (emulated), so
+the scaling is per tensor.
+
+Throughput, same protocol as below (5M tokens, 104 steps, seed 0, steady
+window over the second half, fresh compile per run), one run per tree on each
+GB10 (alice, bob):
+
+| | `b9f2292` (bf16) | `--fp8-mlp` | |
+| --- | ---: | ---: | ---: |
+| dense 50M | 106.4k-106.7k (461 ms/step) | **121.2k (405 ms/step)** | +13.7% |
+| dense 0.6B | 15.3k-15.5k | **17.4k-17.7k** | +14% |
+| dense 50M, 2 nodes | 204k aggregate | **232k aggregate** (1.91x) | +13.7% |
+| peak alloc 50M / 0.6B | 13.96 / 63.2 GiB | 10.26 / 49.8 GiB | |
+
+(MoE experts gained the fp8 path in the next entry.)
+
+Quality, same 4,100-step parity protocol as the 2026-09-30 entry
+(held-out loss; `b9f2292` bf16 vs this tree):
+
+| step | 410 | 820 | 1230 | 1640 | 2050 | 2460 | 2870 | 3280 | 3690 | 4100 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bf16 | 1.3692 | 1.0989 | 1.0297 | 0.9878 | 0.9573 | 0.9332 | 0.9137 | 0.8986 | 0.8876 | 0.8810 |
+| fp8 fake-quant (just-in-time scales) | 1.3604 | 1.0966 | 1.0266 | 0.9855 | 0.9551 | 0.9315 | 0.9120 | 0.8971 | 0.8862 | 0.8799 |
+| `--fp8-mlp` | 1.3396 | 1.0897 | 1.0234 | 0.9824 | 0.9523 | 0.9286 | 0.9087 | 0.8933 | 0.8824 | 0.8762 |
+
+Full matched 1B-token run (the canonical 50M recipe, held-out val every 5%,
+`b9f2292` on bob vs `--fp8-mlp` on alice): final val **0.7706 vs 0.7723**,
+fp8 ahead at 19 of 20 checkpoints (behind only at 5%: 1.0743 vs 1.0721), in
+**2.33 h vs 2.65 h** of training (115.8k vs 102.0k real tok/s including
+validation).
+
+| % of run | 5 | 10 | 25 | 50 | 75 | 90 | 100 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `b9f2292` val | 1.0721 | 0.9729 | 0.8839 | 0.8229 | 0.7880 | 0.7763 | 0.7723 |
+| `--fp8-mlp` val | 1.0743 | 0.9725 | 0.8822 | 0.8213 | 0.7868 | 0.7748 | 0.7706 |
+
+On the 4,100-step parity run `--fp8-mlp` is ahead at every checkpoint. Not a precision effect (the real
+kernels are more precise than the fake-quant emulation in several places):
+a saturation count shows the forward tensors never clip, while early-training
+gradient spikes in `d_gu` and `dy` do (steps 1-199: ~0.3-0.8 clipped
+layer-tensors per step, up to 4.7x over range; rare after step 200) — delayed
+scaling acts as elementwise gradient clipping where training is spikiest.
+`FP8_HEADROOM_BINADES` trades that off. The flag stays opt-in because it
+changes numerics; per-element error vs fp32 is 5-8% on every MLP output and
+gradient.
+
+## 2026-09-30 — fused q/k norm + RoPE, SwiGLU backward tiles
+
+Kernel-level trace of the compiled 50M step (489 ms, no idle gaps): GEMMs
+261 ms (the 147 ms of fused-SwiGLU GEMMs included), flash-attn 105 ms,
+q/k norm + RoPE 56 ms, main RMSNorm 42 ms, optimizer 20 ms. At dim 512
+everything outside attention is bandwidth-bound — the non-SwiGLU GEMMs
+already run at ~190-237 GB/s — so the remaining wins are passes removed,
+not faster kernels.
+
+1. **`--fused-qk-rope` (default on), `_QKNormRoPEAttention`.** The q/k
+   RMSNorm + RoPE path was 2 forward and 7 backward inductor kernels moving
+   ~575 MB/layer in the backward against a ~275 MB minimum: two
+   weight-gradient reductions re-read the RoPE gradient, the forward saved
+   contiguous copies of pre-norm q/k that already live in `qkv`, and one
+   kernel only copied dv into the dqkv buffer. Now one Triton kernel each
+   way: the forward reads q/k straight out of `qkv` and writes rotated q/k +
+   a per-head rstd; flash-attn writes dv directly into its slice of dqkv;
+   the backward does RoPE + norm backward for every q/k head of a token block
+   in one pass with deterministic per-program norm-weight partial sums.
+   Attention block fwd+bwd 15.2 -> 13.3 ms/layer. Numerics: the forward is
+   correctly rounded against an fp64 reference (the compiled unfused path:
+   70%), and every gradient (dq, dk, dv, both norm weights) is closer to fp64
+   than the unfused path's.
+2. **SwiGLU backward tiles.** dgrad 64x64x32/4 warps -> 128x128x32/8 warps,
+   wgrad (32, 64, 128)/4 warps -> (64, 64, 256)/8 warps: halves the per-tile
+   SwiGLU-derivative recompute. Bit-identical output; dgrad 1.08x dense /
+   1.19x MoE, wgrad 1.07x / 1.06x. The forward's 64x64x32 was already the
+   best of 49 configs.
+
+Found along the way: inductor launches user Triton kernels with runtime
+Python floats typed **fp64** (Triton's own launcher uses fp32), which made
+the first fused forward 2.9x slower in-graph than standalone; float kernel
+arguments must be `tl.constexpr`.
+
+Same protocol as below (5M tokens, 104 steps, seed 0, steady window over the
+second half, fresh compile per run), one run per tree on each GB10:
+
+| | dense 50M | MoE 8x2 | 0.6B | peak alloc |
+| --- | ---: | ---: | ---: | --- |
+| `cbb60d6` | 99.6k (493 ms/step) | 74.8k-74.9k (656 ms) | 14.6k-14.8k | unchanged |
+| + SwiGLU tiles only | 100.8k-100.9k (+1.2%) | | | |
+| 2 nodes (alice + bob), dense | | | | 192k -> **204k aggregate** (1.91x) |
+| + fused q/k norm + RoPE | **106.7k-106.8k (+7.2%, 460 ms)** | **80.1k-80.3k (+7.1%, 612 ms)** | **15.3k-15.5k (+4.5%)** | 13.96 / 18.10 / 63.2 GiB |
+
+Matched dense run, `cbb60d6` (bob) vs this tree (alice): the 1B-token
+schedule truncated at 4,100 steps (~200M tokens, `--max-train-steps 4100`),
+held-out `fineweb_10m_val_fixed_seed0` every 410 steps. This tree is ahead or
+tied at every checkpoint and trains the 4,100 steps 7.1% faster
+(1,884 s vs 2,027 s):
+
+| step | 410 | 820 | 1230 | 1640 | 2050 | 2460 | 2870 | 3280 | 3690 | 4100 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cbb60d6` val | 1.3744 | 1.1010 | 1.0305 | 0.9878 | 0.9581 | 0.9342 | 0.9144 | 0.8993 | 0.8883 | 0.8817 |
+| this tree | 1.3692 | 1.0989 | 1.0297 | 0.9878 | 0.9573 | 0.9332 | 0.9137 | 0.8986 | 0.8876 | 0.8810 |
+
+Measured and not adopted: fp8 GEMMs at dim 512 (`_scaled_mm` is 1.25-2x
+faster per GEMM, saving at most ~74 ms/step, but operand quantization costs
+~143 ms/step even with delayed scaling, and fp8 dgrad would re-materialize
+`d_gate_up`); a custom flash-attn build (its main backward kernel already
+runs at ~55 TFLOP/s; the recoverable ~3.5% is in side passes — the GQA
+dk/dv sum and fp32 dq conversion — that need a patched FA2 extension).
+
+## 2026-08-23 — GB10 throughput optimization (dense 50M and MoE 8x2)
+
+Two parallel optimization sessions on top of `40096c0`, merged here. The
+training recipe is unchanged: whole-document no-split packing, data schedule,
+resume fingerprint, checkpoint layout and HF export are all as before; every
+change is at the kernel / overhead level, and the defaults still train the
+same model (verified with matched 1B-token runs below).
+
+Protocol for single-node numbers: one GB10, `fineweb_1b.jsonl`, seed 0,
+`--target-tokens 5000000` (104 steps of 49,152 tokens), steady window tok/s
+over the second half of the run, compile mode `default`,
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
+
+| | dense 50M | MoE 8x2 | peak alloc |
+| --- | ---: | ---: | --- |
+| `40096c0` | 83.7k | 59.3k | 14.08 / 18.13 GiB |
+| + attention / optimizer changes (A1-A5) | 88.4k (+5.6%) | 65.2k (+10.0%) | unchanged |
+| + MoE dispatch, GEMM autotune, fused SwiGLU (B1-B5) | **96.8k-99.3k (+16-19%)** | **72.4k-74.5k (+22-25%)** | 13.9-14.05 / 18.1 GiB |
+| 2 nodes (alice + bob), dense | ~140k before | **192k aggregate**, rank checkpoints bit-identical | |
+
+Dense numbers vary by about ±1% between compiles (GEMM autotuning picks can
+differ from one benchmarking pass to the next), so they are quoted as ranges.
+
+### Matched 1B-token runs (base vs this tree, same seed/data/flags, validation on `fineweb_10m_val_fixed_seed0` every 5%)
+
+| path | base final val (nats/byte) | optimized final val | base wall / real tok/s | optimized wall / real tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| MoE 8x2 | 0.7443 | 0.7434 | 4.91 h / 56.6k | 3.92 h / 70.9k |
+| dense 50M | 0.7737 | 0.7717 | 3.48 h / 79.8k | 2.96 h / 94.0k |
+
+Validation loss tracks within 0.001-0.004 nats at every 5% checkpoint on both
+paths (the optimized tree is marginally ahead throughout).
+
+### Session A: attention, forward/backward, optimizer
+
+1. **flash-attn varlen traced inside the compiled graph.** flash-attn 2.8
+   registers its varlen kernels as torch custom ops, so the per-layer
+   `@torch._dynamo.disable` island is gone: one graph per forward/backward
+   (1 unique graph across varying document counts; `cu_seqlens` stays
+   `mark_dynamic`). +2.4% dense.
+2. **Host-side per-step global token counts.** Every rank knows the whole
+   packed schedule, so the global real-token count of each DDP step is a
+   constant: no per-step all_reduce and no `.item()` sync between backward
+   and the optimizer. +0.5%.
+3. **Triton batched GEMM for Muon's Newton-Schulz.** cuBLAS's batched bf16
+   heuristics on sm_121 pick 32x32 wmma kernels for the NS products
+   (19-34 TFLOP/s) and `baddbmm` copies its bias matrix into the output
+   first; a small Triton kernel computing `alpha*A@B + beta*C` with fp32
+   accumulation runs them at 51-64 TFLOP/s, bit-identical to cuBLAS. Tile
+   configs are derived from the shape (never autotuned) so DDP ranks stay
+   bit-identical; cuBLAS fallback off-CUDA. Optimizer step 33 -> 22 ms
+   (dense), 133 -> 73 ms (MoE).
+4. **Nesterov update staged straight into the bf16 NS buffer** and
+5. **fused momentum + Nesterov Triton pass** (bit-identical to the two-pass
+   `torch.lerp` version; torch path kept as fallback). Optimizer step
+   22 -> 17.8 ms (dense), 73 -> 61 ms (MoE).
+
+Not adopted (measured): cuDNN attention (jagged-NT SDPA cannot train in
+torch 2.12; the THD `aten::_cudnn_attention_forward` call hangs); torch's
+built-in FA2 (same speed); SYRK-style symmetric NS products (3-5%, not
+worth a second kernel); cuBLASLt / fp16 / layout changes for the NS bmm.
+A custom sm_121 build of flash-attn 2.8.3 with 8 forward / 11 backward
+`kernel_traits` variants showed the stock backward config is already the
+best that fits GB10's 99 KB shared memory (the 4.7x bwd/fwd ratio is
+structural); the forward could gain 9% (~0.3% of a step) by taking FA2's
+sm8x 64x64 path on cc 12.x — left as an upstream suggestion.
+
+### Session B: MoE dispatch, GEMM selection, fused SwiGLU
+
+1. **Gather-only expert dispatch** (`_GatherTopK` / `_CombineTopK`): the
+   sort-based `index_put_(accumulate=True)` backward and the scatter combine
+   become gathers by the inverse permutation. +3.6% MoE.
+2. **One packed all-reduce** in `global_load_balancing_loss` (was four).
+3. **`--autotune-gemm` (default on).** Inductor's `is_big_gpu()` gate
+   (>= 68 SMs) silently disabled Triton GEMM templates on the 48-SM GB10, so
+   `mode="max-autotune"` never tried them (hence the old "max-autotune is
+   slower" note). With the gate bypassed and only GEMM autotuning enabled,
+   Triton wins the output-heavy shapes (gate_up 2.02 vs 2.70 ms, down-proj
+   `addmm` 1.24 vs 1.74 ms) and cuBLAS keeps the K=49152 weight gradients.
+   +4.3% dense. First uncached compile +20-30 s. Use `--no-autotune-gemm` on
+   heterogeneous nodes.
+4. **`--fused-swiglu` (default on).** Triton grouped GEMM with the SwiGLU
+   epilogue for the dense MLP (E=1) and the experts (E=8, stock weight
+   layout), Triton grouped dgrad / down-proj / wgrad kernels with device-side
+   offsets (`torch._grouped_mm` on sm_121 is a host-synchronizing per-expert
+   cuBLAS loop), and
+5. **SwiGLU derivative evaluated inside the dgrad/wgrad GEMM prologues**, so
+   the `d_gate_up` buffer and its ~755 MB/layer pass disappear. Rounding
+   points match the unfused path. +11-12% on both paths over (3).
+
+Dead ends (don't repeat): coordinate-descent tuning (no change), custom
+RMSNorm / qk-norm+RoPE kernels (inductor's are at bandwidth), hand-written
+dispatch gather/scatter kernels, FlexAttention with document block masks
+(slower than FA2), inductor's own Triton grouped_mm template (TMA, loses to
+aten on these shapes), padding the lm_head to 264/320.
+
+### Measured GB10 (sm_121) facts worth keeping
+
+- bf16 cuBLAS GEMM 55-77 TFLOP/s at the default shapes; ~220 GB/s device
+  bandwidth; at dim 512 every elementwise pass is bandwidth-bound.
+- cuBLAS batched bf16 `bmm`/`baddbmm` is mis-tuned (see A3); cuBLAS `addmm`
+  with a full-matrix bias is 1.8-2.5x slower than `mm` + add.
+- Inductor refuses Triton GEMM templates below 68 SMs unless `is_big_gpu()`
+  is bypassed (B3).
+- `F.grouped_mm` is the host-synchronizing fallback (DtoH + stream sync per
+  call).
+- With `expandable_segments:True` the first ~10-20 steps are slow while the
+  allocator grows; benchmark harnesses need >= 20 warm-up steps.
+- flash-attn 2.8.3 varlen custom ops trace under `torch.compile`; FA2 fwd
+  1.2 ms / bwd 5.4-5.7 ms per layer at the default window.
+
+Where the time goes now (dense, ~500 ms/step): GEMMs ~190 ms, flash-attn
+~95 ms (backward 75), SwiGLU/activation traffic ~60 ms, norms/RoPE ~50 ms,
+optimizer 18 ms. The remaining headroom without changing the recipe is
+mostly the FA2 backward kernel and bf16 activation traffic the recipe
+requires.
