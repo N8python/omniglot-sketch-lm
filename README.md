@@ -3,7 +3,7 @@
 Code for an autoregressive transformer over discrete image tokens, pretrained on a 10-billion-token corpus of 32×32 sketches
 and evaluated on Omniglot, which it never sees in pretraining.
 
-- **Web demo** (runs in the browser, nothing sent to a server): https://n8python.github.io/omniglot-sketch-lm-demo/
+- **Web demo** (runs in the browser, nothing sent to a server): https://n8programs.com/omniglot-sketch-lm-demo/
   ([source](https://github.com/N8python/omniglot-sketch-lm-demo))
 
 ![One-shot error against the number of position orders](sheets/figure_orders.png)
