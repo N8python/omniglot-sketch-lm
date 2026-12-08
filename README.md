@@ -5,6 +5,9 @@ and evaluated on Omniglot, which it never sees in pretraining.
 
 - **Web demo** (runs in the browser, nothing sent to a server): https://n8programs.com/omniglot-sketch-lm-demo/
   ([source](https://github.com/N8python/omniglot-sketch-lm-demo))
+- **Weights** (full precision; pretrained model, pair fine-tune, tokenizer): https://huggingface.co/N8Programs/omniglot-sketch-lm
+- **Pretraining corpus** (images, tokens, and the 10-billion-token documents as trained on):
+  https://huggingface.co/datasets/N8Programs/omniglot-sketch-lm-pretraining-corpus
 
 ![One-shot error against the number of position orders](sheets/figure_orders.png)
 
@@ -86,6 +89,20 @@ Everything was run on two NVIDIA DGX Sparks, and the scripts say so in a few pla
 - Pretraining is data-parallel over two nodes; `spark-gpt/run_ddp.sh` has the master address (`192.168.100.10`) and network
   interface name of our link.
 - The launchers log to Weights & Biases with `--wandb-entity n8programs`; change or remove that.
+
+### Downloading instead of rebuilding
+
+The trained weights and the pretraining corpus are on the Hugging Face Hub, laid out like this checkout, so any of the steps
+below can be skipped:
+
+```bash
+hf download N8Programs/omniglot-sketch-lm --local-dir ~/omniglotProject          # weights, 1 GB: replaces steps 2, 4 and the fine-tuning run of 6
+hf download N8Programs/omniglot-sketch-lm-pretraining-corpus --repo-type dataset --local-dir ~/omniglotProject/data   # 24 GB: replaces steps 1 and 3
+```
+
+Omniglot is in neither; fetch and build it as in step 1 (`./fetch.sh ~/omniglotProject/data/raw omniglot`, then the
+`--sources omniglot` build). The corpus keeps the licenses of its sources, one of which is for non-commercial research use
+only; see the dataset card.
 
 ### 1. Corpus
 
@@ -182,5 +199,6 @@ one-shot trials are drawn, is used for evaluation and for the example characters
 
 MIT, see `LICENSE`. `spark-gpt/` is a modified copy of [spark-gpt](https://github.com/N8python/spark-gpt) (MIT).
 `fsq_ae/vendor/muon_reference.py` is the Muon optimizer from [KellerJordan/Muon](https://github.com/KellerJordan/Muon) (MIT).
-The corpus sources keep their own licenses; `corpus/fetch.sh` lists where each comes from, and none of their data is in this
-repository.
+The corpus sources keep their own licenses; `corpus/fetch.sh` lists where each comes from, the
+[dataset card](https://huggingface.co/datasets/N8Programs/omniglot-sketch-lm-pretraining-corpus) lists the terms of each, and
+none of their data is in this repository.
